@@ -1,0 +1,169 @@
+import { create } from 'zustand'
+
+const MAX_HIST    = 60
+const PERSIST_N   = 3
+const COOLDOWN_MS = 30000
+
+function buildReport(data) {
+  return `JNANIK AI AGENT REPORT
+Generated: ${new Date().toLocaleString()}
+
+Machine:     ${data.machine} (${data.machineId})
+Risk Level:  ${data.risk?.toFixed(0)}% - ${data.status}
+Issue:       ${data.root_cause}
+Evidence:    ${data.sensor_evidence}
+
+Recommended: ${data.recommended_action}
+${data.predicted_failure ? `Prediction:  ${data.predicted_failure}` : ''}
+${data.manager_explain ? `Financial:   ${data.manager_explain.financial_loss_display} if ignored` : ''}
+
+-- Jnanik AI Agent`
+}
+
+export const useMachineStore = create((set, get) => ({
+  machineIds: ['CNC_01', 'CNC_02', 'PUMP_03', 'CONVEYOR_04'],
+  machines:   { CNC_01: null, CNC_02: null, PUMP_03: null, CONVEYOR_04: null },
+  history: {
+    CNC_01:      { temperature_C: [], vibration_mm_s: [], rpm: [], current_A: [], risk: [] },
+    CNC_02:      { temperature_C: [], vibration_mm_s: [], rpm: [], current_A: [], risk: [] },
+    PUMP_03:     { temperature_C: [], vibration_mm_s: [], rpm: [], current_A: [], risk: [] },
+    CONVEYOR_04: { temperature_C: [], vibration_mm_s: [], rpm: [], current_A: [], risk: [] },
+  },
+  alerts:        [],
+  notifications: [],
+  anomalyCount:  { CNC_01: 0, CNC_02: 0, PUMP_03: 0, CONVEYOR_04: 0 },
+  lastAlertTime: { CNC_01: 0, CNC_02: 0, PUMP_03: 0, CONVEYOR_04: 0 },
+  lastAlertStatus: { CNC_01: '', CNC_02: '', PUMP_03: '', CONVEYOR_04: '' },
+  selectedMachine: 'CNC_01',
+  connected:   false,
+  paused:      false,
+  dataMode:    'simulation',
+
+  setConnected:       (v) => set({ connected: v }),
+  setSelectedMachine: (id) => set({ selectedMachine: id }),
+
+  togglePause: async () => {
+    const next = !get().paused
+    set({ paused: next })
+    try { await fetch(`/pause?paused=${next}`, { method: 'POST' }) } catch {}
+  },
+
+  setDataMode: async (mode) => {
+    try {
+      const res  = await fetch('/set_mode', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      })
+      const data = await res.json()
+      set({ dataMode: data.current_mode })
+    } catch { set({ dataMode: mode }) }
+  },
+
+  updateMachine: (data) => {
+    const { machines, history, alerts, notifications,
+            anomalyCount, lastAlertTime, lastAlertStatus } = get()
+    const id = data.machineId
+    if (!(id in machines)) return
+
+    // ── Update history (always) ──────────────────────────────────────────────
+    const prev = history[id]
+    const newHistory = {
+      temperature_C:  [...(prev.temperature_C  || []).slice(-MAX_HIST+1), data.temperature_C  ?? data.temperature ?? 0],
+      vibration_mm_s: [...(prev.vibration_mm_s || []).slice(-MAX_HIST+1), data.vibration_mm_s ?? data.vibration  ?? 0],
+      rpm:            [...(prev.rpm            || []).slice(-MAX_HIST+1), data.rpm            ?? 0],
+      current_A:      [...(prev.current_A      || []).slice(-MAX_HIST+1), data.current_A      ?? 0],
+      risk:           [...(prev.risk           || []).slice(-MAX_HIST+1), data.risk           ?? 0],
+    }
+
+    // ── Smart alert logic ────────────────────────────────────────────────────
+    const now = Date.now()
+    const newAnomalyCount    = { ...anomalyCount }
+    const newLastAlertTime   = { ...lastAlertTime }
+    const newLastAlertStatus = { ...lastAlertStatus }
+    const newAlerts          = [...alerts]
+    const newNotifications   = [...notifications]
+
+    const isAnomalous = data.risk > 40
+    newAnomalyCount[id] = isAnomalous ? (newAnomalyCount[id] || 0) + 1 : 0
+
+    const cooldownOk     = (now - (newLastAlertTime[id] || 0)) > COOLDOWN_MS
+    const statusChanged  = data.status !== lastAlertStatus[id]
+    const shouldAlert    = newAnomalyCount[id] >= PERSIST_N && (cooldownOk || statusChanged) && data.risk > 40
+
+    if (shouldAlert) {
+      newLastAlertTime[id]   = now
+      newLastAlertStatus[id] = data.status
+
+      const alert = {
+        id: `${id}-${now}`, ts: now,
+        timestamp: new Date().toLocaleTimeString(),
+        machineId: id, machine: data.machine,
+        risk: data.risk, status: data.status, color: data.color,
+        message: data.root_cause, analysis: data,
+        level: data.risk > 82 ? 'critical' : data.risk > 60 ? 'warning' : 'info',
+      }
+      newAlerts.unshift(alert)
+      // Max 8 alerts, no duplicates
+      const seen = new Set()
+      const deduped = newAlerts.filter(a => {
+        const key = `${a.machineId}-${a.status}`
+        if (seen.has(key)) return false
+        seen.add(key); return true
+      }).slice(0, 8)
+
+        // Auto-generate report for critical/warning — in-app only
+        if (data.risk > 60) {
+          const notif = {
+            id: `notif-${now}`, ts: now,
+            timestamp: new Date().toLocaleTimeString(),
+            machineId: id, machine: data.machine,
+            risk: data.risk, status: data.status, color: data.color,
+            report: buildReport(data), sent: true, autoGenerated: true,
+          }
+          newNotifications.unshift(notif)
+          if (newNotifications.length > 10) newNotifications.pop()
+        }
+
+      set({
+        machines:         { ...machines, [id]: data },
+        history:          { ...history,  [id]: newHistory },
+        alerts:           deduped,
+        notifications:    newNotifications,
+        anomalyCount:     newAnomalyCount,
+        lastAlertTime:    newLastAlertTime,
+        lastAlertStatus:  newLastAlertStatus,
+      })
+      return
+    }
+
+    // Normal update — no alert
+    set({
+      machines:     { ...machines, [id]: data },
+      history:      { ...history,  [id]: newHistory },
+      anomalyCount: newAnomalyCount,
+    })
+  },
+
+  markReportSent: (notifId) => {
+    set(s => ({ notifications: s.notifications.map(n => n.id === notifId ? { ...n, sent: true } : n) }))
+  },
+
+  sortedIds: () => {
+    const { machineIds, machines } = get()
+    return [...machineIds].sort((a, b) => (machines[b]?.risk || 0) - (machines[a]?.risk || 0))
+  },
+
+  agentSummary: () => {
+    const { machines } = get()
+    const vals = Object.values(machines).filter(Boolean)
+    if (!vals.length) return 'Initializing — waiting for sensor data...'
+    const critical = vals.filter(m => m.risk > 82)
+    const warning  = vals.filter(m => m.risk > 40 && m.risk <= 82)
+    const top      = [...vals].sort((a,b) => b.risk - a.risk)[0]
+    if (critical.length > 0)
+      return `🚨 ${critical.length} machine${critical.length>1?'s':''} need${critical.length===1?'s':''} immediate shutdown. ${top.machine} is highest priority at ${top.risk?.toFixed(0)}% risk — ${top.root_cause}.`
+    if (warning.length > 0)
+      return `⚠️ ${warning.length} machine${warning.length>1?'s require':' requires'} attention. ${top.machine} at ${top.risk?.toFixed(0)}% — ${top.recommended_action}.`
+    return `✅ All ${vals.length} machines operating normally. No action required.`
+  },
+}))
